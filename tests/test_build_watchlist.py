@@ -87,8 +87,8 @@ class FailedFetchTest(_Base):
 
 
 class DailyLimitTest(_Base):
-    def test_limit_is_50_and_derived(self):
-        self.assertEqual(bw.RADIKABUNAVI_DAILY_LIMIT, 50)
+    def test_limit_is_30_and_derived(self):
+        self.assertEqual(bw.RADIKABUNAVI_DAILY_LIMIT, 30)
         self.assertEqual(bw.MAX_FSCORE_TICKERS, bw.RADIKABUNAVI_DAILY_LIMIT // bw.CALLS_PER_TICKER)
 
     def test_does_not_call_more_than_limit(self):
@@ -97,8 +97,8 @@ class DailyLimitTest(_Base):
                 mock.patch.object(bw, "_radikabunavi_request", return_value=_good_response()) as req, \
                 mock.patch.object(bw, "update_work_sheet_rows") as upd:
             bw.score_pending_candidates(mock.Mock(), records)
-        self.assertEqual(req.call_count, 50)
-        self.assertEqual(len(upd.call_args[0][2]), 50)
+        self.assertEqual(req.call_count, 30)
+        self.assertEqual(len(upd.call_args[0][2]), 30)
 
 
 def _fy(**kw):

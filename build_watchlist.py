@@ -58,7 +58,7 @@ import radikabu_usage_logger
 # ============================================================
 RADIKABUNAVI_MCP_URL = "https://radikabunavi.com/mcp"
 RADIKABUNAVI_API_KEY = os.environ.get("RADIKABUNAVI_API_KEY", "")
-RADIKABUNAVI_DAILY_LIMIT = 50  # 日次枠100回に収めるため、1回の実行で呼ぶ上限は50回
+RADIKABUNAVI_DAILY_LIMIT = 30  # 日次枠100回に収めるため、1回の実行で呼ぶ上限は30回
 CALLS_PER_TICKER = 1  # build_watchlistはget_edinet_financial_dataのみ呼ぶ(get_stock_scoreは呼ばない)
 MAX_FSCORE_TICKERS = RADIKABUNAVI_DAILY_LIMIT // CALLS_PER_TICKER
 
