@@ -1,0 +1,34 @@
+# 全テストの自動実行。秘密は使わず、リポジトリへの書き込みもしない。
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install
+        run: python -m pip install pytest yfinance pandas numpy requests jquants-api-client gspread google-auth google-generativeai lxml jpholiday
+
+      - name: Test
+        env:
+          PYTHONUTF8: "1"
+        run: python -m pytest -q
