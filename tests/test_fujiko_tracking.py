@@ -287,6 +287,12 @@ class ResolveTests(unittest.TestCase):
             self.assertEqual(cells[1][2], "2026/08/17")
             self.assertEqual(cells[4][2], "的中" if hit else "不的中")
 
+    def test_分割後に取り直した価格では点灯日終値も同じ系列から取る(self):
+        # 登録時の終値は500(1:5分割の前)。取り直した系列は分割調整後で100→103
+        r, _ = self._run([_rec("1111.T", "2026/08/03", 500.0)], {"1111.T": _closes(values=[100.0] * 10 + [103.0, 100.0])})
+        self.assertEqual(r, (1, 1))
+        self.assertEqual(self.ws.update_cells.call_args[0][0][3][2], 3.0)
+
     def test_読み飛ばし条件ごとの件数(self):
         prices = {
             "1111.T": _closes(),                        # 正常に判定される

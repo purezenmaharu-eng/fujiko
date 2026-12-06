@@ -1869,6 +1869,8 @@ def _tracking_register_new_signals(ws, combined_df, ticker_name_map, existing_ke
 def _tracking_resolve_pending_signals(ws, combined_df, records, extra_prices=None, dry_run=False, stats=None):
     """10営業日経過した「追跡中」行の的中判定を確定する。
     終値は extra_prices({ticker: 終値のSeries})にあればそれを、無ければ combined_df を使う。
+    騰落率は点灯日も判定日も同じ系列(分割・配当の調整後)の終値で計算する。シートの「点灯日終値」は登録時点の値で、
+    その後に分割があると系列と食い違うため計算には使わない
     dry_run=True ならシートに書かない。stats(dict)を渡すと、読み飛ばした理由ごとの件数を数える"""
     extra_prices = extra_prices or {}
     stats = {} if stats is None else stats
@@ -1890,7 +1892,7 @@ def _tracking_resolve_pending_signals(ws, combined_df, records, extra_prices=Non
             _skip("行の値が不足")
             continue
         try:
-            lit_close = float(lit_close)
+            float(lit_close)
         except (TypeError, ValueError):
             _skip("行の値が不足")
             continue
@@ -1918,12 +1920,16 @@ def _tracking_resolve_pending_signals(ws, combined_df, records, extra_prices=Non
             _skip("10営業日が未経過")
             continue  # まだ規定営業日数を経過していない
 
+        base_close = closes.iloc[pos]
+        if pd.isna(base_close):
+            _skip("点灯日の終値が欠損")
+            continue
         judge_close = closes.iloc[target_pos]
         if pd.isna(judge_close):
             _skip("判定日の終値が欠損")
             continue
         judge_date_str = closes.index[target_pos].strftime("%Y/%m/%d")
-        pct_change = (judge_close - lit_close) / lit_close * 100
+        pct_change = (judge_close - base_close) / base_close * 100
         is_hit = pct_change >= TRACKING_HIT_THRESHOLD_PCT
 
         resolved_count += 1
