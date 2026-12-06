@@ -337,3 +337,28 @@ def test_daily_return_correlation_identical_and_independent():
     assert abs(ind["rho"]) < 0.4 and ind["n_eff"] > 1.4    # 無関係なら実質2本に近い
     flat = pd.Series(1_000_000.0, index=idx)               # 一定(取引なし)なら算出不可
     assert wf.daily_return_correlation(a, flat)["rho"] is None
+
+
+def test_cost_stress_rows_subtracts_one_more_cost():
+    import inspect
+    import pandas as pd
+    import fujiko
+    import sizing
+    import walkforward as wf
+    assert inspect.signature(fujiko.backtest).parameters["txn_cost_pct"].default == wf.BASE_COST_PCT
+    days = pd.bdate_range("2024-01-01", periods=10)
+    closes = {"A": pd.Series(1000.0, index=days)}
+    trade = {"ticker": "A", "entry_date": days[1], "exit_date": days[5], "entry_price": 1000.0,
+             "stop_price": 950.0, "pnl_pct": 1.0}
+    res = {"trades": {c: [dict(trade)] for c, _ in wf.SIGNALS},
+           "sims": {c: {"equity": wf.align_equity(
+               sizing.simulate_portfolio([dict(trade)], dict(closes), 1_000_000)["equity"], days, 1_000_000)}
+               for c, _ in wf.SIGNALS}}
+    rows = wf.cost_stress_rows(res, closes, days, 1_000_000)
+    r = rows[0]
+    assert r["double"]["final_return_pct"] < r["base"]["final_return_pct"]
+    assert abs(r["base"]["final_return_pct"] - 0.2) < 1e-6      # 建玉20万円 × +1.0%
+    assert abs(r["double"]["final_return_pct"] - 0.16) < 1e-6   # 建玉20万円 × +0.8%
+    assert res["trades"][wf.SIGNALS[0][0]][0]["pnl_pct"] == 1.0  # 元の取引は書き換えない
+    assert "往復0.4%" in wf._cost_stress_html(rows)
+    wf.print_cost_stress(rows)
