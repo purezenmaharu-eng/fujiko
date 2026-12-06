@@ -1033,16 +1033,18 @@ def run(args):
 
     # 3) 出力
     cmp = compare_rows(results, spans, bench_eq, capital, extra_bench=extra_bench)
+    stress = cost_stress_rows(results[NO_GATE], closes_all, bench_days, capital)
     out = args.out or os.path.join("docs", "walkforward.html")
     out = out if os.path.isabs(out) else os.path.join(HERE, out)
     html_text = render(capital=capital, dates=dates, spans=spans, stage_by_date=stage_by_date,
                        results=results, bench_eq=bench_eq, bench_days=bench_days, today=pd.Timestamp.today(),
-                       n_universe=len(prices), cmp=cmp)
+                       n_universe=len(prices), cmp=cmp, cost_stress=stress)
     os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
         f.write(html_text)
     print_summary(results, bench_eq, capital)
     print_compare(cmp)
+    print_cost_stress(stress)
     print(f"✅ HTML出力: {out}")
 
 
@@ -1073,6 +1075,54 @@ def print_summary(results, bench_eq, capital):
 BENCH_LABEL = "1306買い持ち"
 N225_LABEL = "日経平均(^N225)買い持ち"
 EXTRA_KEY = "__extra_bench__"   # cmp の中の、--etfs で足す買い持ち行([(行名, 通期metrics)])
+
+
+BASE_COST_PCT = 0.2   # fujiko.backtest の txn_cost_pct(往復%)の既定値と同じ
+
+
+def cost_stress_rows(res, closes, bench_days, capital):
+    """往復コストを2倍にした場合の比較(表示だけ。判定・順位には使わない)。
+    売買の日と回数の元(シグナル・出口)は同じまま、各取引の pnl_pct からもう1回分のコストを引いて資金管理をやり直す。
+    戻り値: [{"label", "base": 通期metrics, "double": 通期metrics}]"""
+    import sizing
+    rows = []
+    for col, label in SIGNALS:
+        trades = [{**t, "pnl_pct": t["pnl_pct"] - BASE_COST_PCT} for t in res["trades"][col]]
+        sim = sizing.simulate_portfolio(trades, dict(closes), capital)
+        eq = align_equity(sim["equity"], bench_days, capital)
+        rows.append({"label": label,
+                     "base": year_table(res["sims"][col]["equity"], capital)["通期"],
+                     "double": year_table(eq, capital)["通期"]})
+    return rows
+
+
+def _cost_cells(m):
+    if m is None:
+        return ["－"] * 3
+    return [f"{m['final_return_pct']:+.1f}%", f"{m['max_drawdown_pct']:.1f}%", f"{m['sharpe']:.2f}"]
+
+
+def print_cost_stress(rows):
+    print(f"\n--- 取引コスト2倍の比較({NO_GATE}・通期): 騰落率 / 最大DD / シャープ ---")
+    for r in rows:
+        print(f"  {r['label']}: 往復{BASE_COST_PCT:g}% " + " ".join(_cost_cells(r["base"]))
+              + f" | 往復{BASE_COST_PCT * 2:g}% " + " ".join(_cost_cells(r["double"])))
+
+
+def _cost_stress_html(rows):
+    if not rows:
+        return ""
+    head = (f"<tr><th rowspan='2'>シグナル</th><th colspan='3'>往復{BASE_COST_PCT:g}%(今の前提)</th>"
+            f"<th colspan='3'>往復{BASE_COST_PCT * 2:g}%(2倍)</th></tr>"
+            "<tr>" + "<th>騰落</th><th>最大DD</th><th>シャープ</th>" * 2 + "</tr>")
+    body = "".join(
+        f"<tr><td>{html.escape(r['label'])}</td>"
+        + "".join(f"<td>{c}</td>" for c in _cost_cells(r["base"]) + _cost_cells(r["double"])) + "</tr>"
+        for r in rows)
+    return (f"<h2>取引コスト2倍の比較({html.escape(NO_GATE)}・通期)</h2><div class='wrap'><table><thead>{head}</thead>"
+            f"<tbody>{body}</tbody></table></div>"
+            "<p class='muted'>シグナルと出口の日は変えず、各取引の損益からコストをもう1回分引いて資金管理をやり直した値。"
+            "表示だけで、判定には使わない。</p>")
 
 
 def _f(v, fmt, suffix=""):
@@ -1183,7 +1233,7 @@ def _fmt(m):
         f"<td>{m['final_return_pct']:+.1f}%</td><td>{m['max_drawdown_pct']:.1f}%</td><td>{m['sharpe']:.2f}</td>")
 
 
-def render(capital, dates, spans, stage_by_date, results, bench_eq, bench_days, today, n_universe, cmp):
+def render(capital, dates, spans, stage_by_date, results, bench_eq, bench_days, today, n_universe, cmp, cost_stress=None):
     import report_html
     bench_y = year_table(bench_eq, capital)
     parts = []
@@ -1249,6 +1299,7 @@ th:first-child,td:first-child{{text-align:left}}.muted,small{{color:var(--muted)
 <p class="muted">出口ルール: {EXIT_LABEL}</p>
 <p class="muted">更新: {today:%Y/%m/%d} / 資金 {capital:,.0f}円 / 選定は四半期ごと({dates[0]:%Y-%m-%d}〜) / 1回の損失=資金の1%・1銘柄20%まで・100株単位</p>
 {_cmp_html(cmp)}
+{_cost_stress_html(cost_stress)}
 {curves}
 {''.join(parts)}
 {quarter}
