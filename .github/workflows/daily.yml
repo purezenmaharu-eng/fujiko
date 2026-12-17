@@ -44,13 +44,12 @@ jobs:
         run: |
           result=$(python - <<'EOF'
           import datetime, os
-          from zoneinfo import ZoneInfo
           import jpholiday
-          # 定期実行は予定日(UTC 07:00 = JST 16:00)で判定する。起動が遅れて日本時間の0時を過ぎても予定日のまま
-          if os.environ.get("GITHUB_EVENT_NAME") == "schedule":
-              today = datetime.datetime.now(datetime.timezone.utc).date()
-          else:
-              today = datetime.datetime.now(ZoneInfo("Asia/Tokyo")).date()
+          # 対象日 = 直近の東証の大引け(15:30 JST = 06:30 UTC)を迎えた日。定期実行の起動が遅れて翌日になっても予定日のまま
+          now = datetime.datetime.now(datetime.timezone.utc)
+          today = (now - datetime.timedelta(hours=6, minutes=30)).date()
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"FUJIKO_RUN_DATE={today}\n")
           is_weekend = today.weekday() >= 5
           is_holiday = jpholiday.is_holiday(today)
           skip = is_weekend or is_holiday
@@ -64,7 +63,7 @@ jobs:
           echo "skip=$skip_line" >> "$GITHUB_OUTPUT"
           if [ "$skip_line" = "true" ]; then
             reason_line=$(echo "$result" | sed -n '2p')
-            today_str=$(TZ=Asia/Tokyo date +%Y-%m-%d)
+            today_str=$(grep '^FUJIKO_RUN_DATE=' "$GITHUB_ENV" | cut -d= -f2)
             echo "::notice::${today_str} is not a JP business day (${reason_line}) - skipping run"
           fi
       - name: Run Fujiko script (JP market)
