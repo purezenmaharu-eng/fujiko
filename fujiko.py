@@ -1799,6 +1799,12 @@ def fetch_tracking_prices(tickers, start, end=None, chunk_size=None, downloader=
         print(f"⚠️ 追跡用の価格を取得できなかった銘柄 {len(failed)}件(判定を見送ります): {failed[:10]}{'...' if len(failed) > 10 else ''}")
     return prices, failed
 
+def run_date():
+    """この実行が対象とする日。GitHub Actions の起動が遅れても予定日のまま記録できるよう、
+    ワークフローが渡す FUJIKO_RUN_DATE(YYYY-MM-DD)を優先する。無ければ実行した日"""
+    value = os.environ.get("FUJIKO_RUN_DATE", "").strip()
+    return date.fromisoformat(value) if value else date.today()
+
 def _tracking_fetch_missing_prices(records, known_tickers, market, today=None, fetcher=None):
     """combined_df に無い「追跡中」の銘柄の価格を追加で取る。失敗しても空dictを返す(他の判定は続ける)"""
     try:
@@ -1806,7 +1812,7 @@ def _tracking_fetch_missing_prices(records, known_tickers, market, today=None, f
         if not earliest:
             return {}
         start = (min(earliest.values()) - pd.Timedelta(days=7)).strftime("%Y-%m-%d")
-        end = ((pd.Timestamp.today() if today is None else pd.Timestamp(today)) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+        end = (pd.Timestamp(run_date() if today is None else today) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
         prices, failed = (fetcher or fetch_tracking_prices)(sorted(earliest), start, end)
         print(f"📈 追跡用の価格を追加取得: {len(prices)}銘柄(取得失敗{len(failed)}件)")
         return prices
@@ -2328,7 +2334,7 @@ if __name__ == "__main__":
         run_tracking_dryrun()
         sys.exit(0)
     START = "2023-01-01"
-    END   = (date.today() + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    END   = (run_date() + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
     BENCH = "^GSPC" if MARKET == "US" else "1306.T"
 
     _watchlist_tickers = set()
@@ -2475,7 +2481,7 @@ if __name__ == "__main__":
     # LINE通知送信
     # ============================================================
     print("\n📱 LINE通知送信中...")
-    today = date.today().strftime("%Y/%m/%d")
+    today = run_date().strftime("%Y/%m/%d")
     MARKET_LABEL = "🇺🇸 米国株" if MARKET == "US" else "🇯🇵 日本株"
     msg = f"📊 {today} フジコシグナル({MARKET_LABEL})\n"
     msg += "=" * 25 + "\n"
