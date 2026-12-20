@@ -17,12 +17,12 @@ FUJIKO_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 WANTED_VARS = {
     "TRACKING_HEADERS", "TRACKING_SIGNAL_COLUMNS", "TRACKING_HOLD_DAYS", "TRACKING_HIT_THRESHOLD_PCT",
     "TRACKING_LOOKBACK_DAYS", "TRACKING_REQUIRED_HEADERS", "_tracking_failed",
-    "TRACKING_PRICE_CHUNK_SIZE", "TRACKING_PRICE_CHUNK_WAIT_SEC", "TRACKING_MIN_CALENDAR_DAYS",
+    "TRACKING_PRICE_CHUNK_SIZE", "TRACKING_PRICE_CHUNK_WAIT_SEC", "TRACKING_MIN_CALENDAR_DAYS", "TRACKING_BENCH",
 }
 WANTED_FUNCS = {
     "_tracking_register_new_signals", "_tracking_get_records", "_tracking_resolve_pending_signals", "run_signal_tracking",
     "_tracking_market_of", "_tracking_pending_tickers", "_tracking_close_series", "fetch_tracking_prices",
-    "_tracking_fetch_missing_prices",
+    "_tracking_fetch_missing_prices", "_tracking_fetch_bench",
 }
 
 
@@ -322,6 +322,44 @@ class ResolveTests(unittest.TestCase):
         df = pd.DataFrame({"Close": [100.0] * 10 + [103.0, 100.0], "Ticker": "1111.T"}, index=idx)
         r = self.resolve(self.ws, df, [_rec("1111.T")], extra_prices={})
         self.assertEqual(r, (1, 1))
+
+
+class BenchDiffTests(unittest.TestCase):
+    """2026-12-20 追加: 「1306との差pt」(17列目)。的中の判定は変えない"""
+    def setUp(self):
+        self.ns = _load_namespace()
+        self.ns["_sheets_call_with_retry"] = lambda fn, *a, **k: fn(*a, **k)
+        self.ns["gspread"] = mock.Mock(Cell=lambda row, col, value: (row, col, value))
+        self.resolve = self.ns["_tracking_resolve_pending_signals"]
+        self.ws = mock.Mock()
+        self.empty = pd.DataFrame({"Ticker": [], "Close": []})
+
+    def test_同じ日付の1306の騰落率を引いた差を17列目に書く(self):
+        bench = _closes(values=[400.0] * 10 + [404.0, 400.0])          # 1306は +1%
+        r = self.resolve(self.ws, self.empty, [_rec("1111.T", "2026/08/03", 100.0)],
+                         extra_prices={"1111.T": _closes(values=[100.0] * 10 + [103.0, 100.0])}, bench=bench)
+        self.assertEqual(r, (1, 1))                                     # 的中の判定は+2%のまま
+        cells = self.ws.update_cells.call_args[0][0]
+        self.assertEqual([c[1] for c in cells], [9, 10, 11, 12, 13, 17])
+        self.assertEqual(cells[5][2], 2.0)                              # +3% − +1%
+        self.assertEqual(self.ns["TRACKING_HEADERS"][16], "1306との差pt")
+
+    def test_1306の終値が無い日は書かない(self):
+        bench = _closes(start="2026-08-04")                              # 点灯日(08/03)が無い
+        self.resolve(self.ws, self.empty, [_rec("1111.T", "2026/08/03", 100.0)],
+                     extra_prices={"1111.T": _closes()}, bench=bench)
+        self.assertEqual([c[1] for c in self.ws.update_cells.call_args[0][0]], [9, 10, 11, 12, 13])
+
+    def test_1306の取得は日本株だけで失敗しても止まらない(self):
+        self.ns["run_date"] = lambda: pd.Timestamp("2026-10-29").date()
+        recs = [_rec("1111.T", "2026/08/03")]
+        self.assertIsNone(self.ns["_tracking_fetch_bench"](recs, "US", today="2026-10-29", fetcher=mock.Mock()))
+        boom = mock.Mock(side_effect=RuntimeError("x"))
+        with redirect_stdout(io.StringIO()):
+            self.assertIsNone(self.ns["_tracking_fetch_bench"](recs, "JP", today="2026-10-29", fetcher=boom))
+        ok = mock.Mock(return_value=({"1306.T": _closes()}, []))
+        self.assertIsNotNone(self.ns["_tracking_fetch_bench"](recs, "JP", today="2026-10-29", fetcher=ok))
+        self.assertEqual(ok.call_args[0][0], ["1306.T"])
 
 
 class FetchMissingPricesTests(unittest.TestCase):
