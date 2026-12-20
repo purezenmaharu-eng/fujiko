@@ -1680,7 +1680,10 @@ TRACKING_HEADERS = [
     "ラジ株判定", "Evy式割安率%",
     "ステータス", "判定日", "判定時終値", "騰落率%", "的中",
     "推奨株数", "損切り損失額", "根拠・出どころ",  # 後ろに足す(判定結果の書き込み位置=9〜13列目を動かさないため)
+    "1306との差pt",  # 2026-12-20 追加: 同じ点灯日→判定日の1306(TOPIX連動ETF)の騰落率を引いた差。参考で、的中の判定は変えない
 ]
+# 「1306との差pt」の比較先(日本株だけ。米国株は空欄のまま)
+TRACKING_BENCH = {"JP": "1306.T"}
 TRACKING_SIGNAL_COLUMNS = {
     "Ace_Start": "Ace",
     "King_Start": "King",
@@ -1820,6 +1823,23 @@ def _tracking_fetch_missing_prices(records, known_tickers, market, today=None, f
         print(f"⚠️ 追跡用の価格の追加取得に失敗(監視銘柄分の判定は続けます): {type(e).__name__}: {e}")
         return {}
 
+def _tracking_fetch_bench(records, market, today=None, fetcher=None):
+    """「1306との差pt」用に比較先の終値を取る。対象が無い・取れないときは None(判定は続ける)"""
+    ticker = TRACKING_BENCH.get(market)
+    if not ticker:
+        return None
+    try:
+        earliest = _tracking_pending_tickers(records, market, today=today)
+        if not earliest:
+            return None
+        start = (min(earliest.values()) - pd.Timedelta(days=7)).strftime("%Y-%m-%d")
+        end = (pd.Timestamp(run_date() if today is None else today) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+        prices, _ = (fetcher or fetch_tracking_prices)([ticker], start, end)
+        return prices.get(ticker)
+    except Exception as e:
+        print(f"⚠️ 1306の価格の取得に失敗(「1306との差pt」は空欄のまま、判定は続けます): {type(e).__name__}: {e}")
+        return None
+
 def _tracking_register_new_signals(ws, combined_df, ticker_name_map, existing_keys, valuations=None):
     """直近 TRACKING_LOOKBACK_DAYS 行の点灯シグナルを「追跡」シートに新規登録する(古い順)。
     戻り値: (新規登録件数, うち過去日分の件数)。過去日の行には登録時点のバリュエーションを付けない"""
@@ -1864,6 +1884,7 @@ def _tracking_register_new_signals(ws, combined_df, ticker_name_map, existing_ke
                     "見送り" if pos["skip"] else pos["shares"],
                     "－" if pos["skip"] else -round(pos["loss"]),
                     f"{info['reason']}【出どころ】{info['source']}",
+                    "",  # 1306との差pt(判定時に書く)
                 ])
                 existing_keys.add(key)
                 if not is_latest:
@@ -1872,12 +1893,14 @@ def _tracking_register_new_signals(ws, combined_df, ticker_name_map, existing_ke
         _sheets_call_with_retry(ws.append_rows, new_rows, value_input_option="RAW")
     return len(new_rows), past_count
 
-def _tracking_resolve_pending_signals(ws, combined_df, records, extra_prices=None, dry_run=False, stats=None):
+def _tracking_resolve_pending_signals(ws, combined_df, records, extra_prices=None, dry_run=False, stats=None, bench=None):
     """10営業日経過した「追跡中」行の的中判定を確定する。
     終値は extra_prices({ticker: 終値のSeries})にあればそれを、無ければ combined_df を使う。
     騰落率は点灯日も判定日も同じ系列(分割・配当の調整後)の終値で計算する。シートの「点灯日終値」は登録時点の値で、
     その後に分割があると系列と食い違うため計算には使わない
-    dry_run=True ならシートに書かない。stats(dict)を渡すと、読み飛ばした理由ごとの件数を数える"""
+    dry_run=True ならシートに書かない。stats(dict)を渡すと、読み飛ばした理由ごとの件数を数える。
+    bench(1306の終値のSeries)を渡すと、同じ点灯日→判定日の1306の騰落率を引いた差を17列目に書く(参考。的中の判定は変えない)。
+    どちらかの日の1306の終値が無ければ書かない"""
     extra_prices = extra_prices or {}
     stats = {} if stats is None else stats
 
@@ -1946,6 +1969,17 @@ def _tracking_resolve_pending_signals(ws, combined_df, records, extra_prices=Non
                   round(float(pct_change), 2), "的中" if is_hit else "不的中"]
         for col_offset, value in enumerate(values):
             cells_to_update.append(gspread.Cell(row=row_num, col=9 + col_offset, value=value))
+        if bench is not None:
+            judge_ts = closes.index[target_pos]
+            try:
+                b0, b1 = bench.loc[lit_date], bench.loc[judge_ts]
+            except KeyError:
+                b0 = b1 = None
+            if b0 is not None and not isinstance(b0, pd.Series) and not isinstance(b1, pd.Series) \
+                    and pd.notna(b0) and pd.notna(b1) and b0:
+                diff = float(pct_change) - (float(b1) - float(b0)) / float(b0) * 100
+                cells_to_update.append(gspread.Cell(row=row_num, col=TRACKING_HEADERS.index("1306との差pt") + 1,
+                                                    value=round(diff, 2)))
 
     if cells_to_update and not dry_run:
         _sheets_call_with_retry(ws.update_cells, cells_to_update, value_input_option="RAW")
@@ -1988,7 +2022,7 @@ def run_signal_tracking(combined_df, ticker_name_map, valuations=None):
             try:
                 if ws.col_count < len(TRACKING_HEADERS):
                     ws.add_cols(len(TRACKING_HEADERS) - ws.col_count)
-                ws.update(range_name="N1:P1", values=[TRACKING_HEADERS[13:]])
+                ws.update(range_name="N1:Q1", values=[TRACKING_HEADERS[13:]])
             except Exception as e:
                 print(f"⚠️ 追跡シートの見出し追加に失敗(処理は継続): {e}")
 
@@ -1999,7 +2033,9 @@ def run_signal_tracking(combined_df, ticker_name_map, valuations=None):
 
         records = _tracking_get_records(ws) if new_count else existing_records
         extra_prices = _tracking_fetch_missing_prices(records, set(combined_df["Ticker"].unique()), MARKET)
-        resolved_count, hit_count = _tracking_resolve_pending_signals(ws, combined_df, records, extra_prices=extra_prices)
+        bench = _tracking_fetch_bench(records, MARKET)
+        resolved_count, hit_count = _tracking_resolve_pending_signals(ws, combined_df, records, extra_prices=extra_prices,
+                                                                      bench=bench)
 
         print(f"✅ シグナル的中率トラッキング: 新規登録{new_count}件 / 判定確定{resolved_count}件 / 的中{hit_count}件(うち過去日{past_count}件)")
         return new_count, resolved_count, hit_count
