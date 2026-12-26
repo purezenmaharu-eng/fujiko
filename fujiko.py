@@ -1228,6 +1228,28 @@ def select_deep_dive_tickers(ranked, signal_tickers, budget):
     """ラジ株ナビで補助深掘りする銘柄を選ぶ。サインが出た銘柄だけを、割安度の高い順に最大budget件"""
     return [t for t, _ in ranked if t in signal_tickers][:budget]
 
+def apply_current_price(radi_fin, radi_score, yf_fin, yf_score):
+    """ラジ株ナビの財務・スコアのうち、株価と時価総額だけをyfinanceの今日の値に差し替えたコピーを返す。
+    ラジ株ナビの pseudoPrice と marketCap は決算期末の株価ベースで、今日の値ではない。
+    そのまま使うと割安率・EV/EBITDA・PBRが古い株価で出るため。
+    今日の値が取れないときは None にし、古い株価では割安率を出さない。元の辞書は書き換えない。"""
+    price = ((yf_score or {}).get("idealPrice") or {}).get("pseudoPrice")
+    yf_years = (yf_fin or {}).get("fiscalYears") or {}
+    market_cap = (yf_years.get("latest") or {}).get("marketCap")
+
+    fin = radi_fin
+    years = (radi_fin or {}).get("fiscalYears")
+    if isinstance(years, dict) and years:
+        latest_key = max(years)
+        latest = {**(years[latest_key] or {}), "marketCap": market_cap}
+        fin = {**radi_fin, "fiscalYears": {**years, latest_key: latest}}
+
+    score = radi_score
+    if radi_score:
+        ideal = {**(radi_score.get("idealPrice") or {}), "pseudoPrice": price}
+        score = {**radi_score, "idealPrice": ideal}
+    return fin, score
+
 def build_fundamental_commentaries(tickers, ticker_name_map):
     """対象銘柄それぞれについて財務データ+スコアを取得し、Gemini解説とバリュエーション情報を生成する。
     【2026/09 依存削減】ラジ株ナビは複数プロジェクト共用・日次100件までのため、
@@ -1268,10 +1290,12 @@ def build_fundamental_commentaries(tickers, ticker_name_map):
                 axes = radi_score.get("axes") or {}
                 val_info["scores"] = axes
                 # ラジ株ナビ側に財務データが取れていれば、そちらの方が精度が高いため優先
+                # (株価と時価総額だけは決算期末の値なので、yfinanceの今日の値を使う)
+                now_fin, now_score = apply_current_price(radi_fin, radi_score, fin, score)
                 if radi_fin:
-                    fin = radi_fin
+                    fin = now_fin
                 if radi_score:
-                    score = radi_score
+                    score = now_score
 
         evy = evy_valuation(fin, score)
         if evy:
