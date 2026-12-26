@@ -38,6 +38,7 @@
 Polygraph/BEPのスキャン対象をこのリストに限定する(fujiko.py側の対応は別途実施)。
 """
 import os
+import re
 import sys
 import json
 import time
@@ -64,6 +65,7 @@ MAX_FSCORE_TICKERS = RADIKABUNAVI_DAILY_LIMIT // CALLS_PER_TICKER
 
 _radikabunavi_session_id = None
 _radikabunavi_disabled = False
+_radikabunavi_reply_error_stop = False  # 使えない応答が続き、確認用の銘柄も取れずに打ち切ったときTrue
 _radikabunavi_call_count = 0  # 実際にAPIへ送信したtools/call回数(キャッシュ命中は数えない)
 
 
@@ -165,14 +167,15 @@ def _cache_write(tool_name, arguments, data):
         pass
 
 
-def radikabunavi_call_tool(tool_name, arguments):
-    """ラジ株ナビMCPのツールを呼び出し、結果(dict)を返す。失敗時はNone。"""
+def radikabunavi_call_tool(tool_name, arguments, use_cache=True):
+    """ラジ株ナビMCPのツールを呼び出し、結果(dict)を返す。失敗時はNone。
+    応答は届いたがエラー(isError)・JSONでない本文だったときは {"raw_text": 本文} を返す(キャッシュしない)。"""
     global _radikabunavi_disabled, _radikabunavi_call_count
     if not RADIKABUNAVI_API_KEY:
         raise RadikabuKeyMissingError("RADIKABUNAVI_API_KEYが未設定(空)です")
     if _radikabunavi_disabled:
         return None
-    cached = _cache_read(tool_name, arguments)
+    cached = _cache_read(tool_name, arguments) if use_cache else None
     if cached is not None:
         return cached
     try:
@@ -187,8 +190,11 @@ def radikabunavi_call_tool(tool_name, arguments):
             print(f"⚠️ ラジ株ナビAPIエラー({tool_name}, {arguments}): {result['error']}")
             return None
         content = result.get("result", {}).get("content", [])
+        is_error = bool(result.get("result", {}).get("isError"))
         for block in content:
             if block.get("type") == "text":
+                if is_error:
+                    return {"raw_text": block["text"]}
                 try:
                     parsed = json.loads(block["text"])
                     _cache_write(tool_name, arguments, parsed)
@@ -652,16 +658,58 @@ def screen_liquidity_and_trend():
 # ============================================================
 # Phase 2: Fスコア判定(未処理分から日次クォータ上限まで処理)
 # ============================================================
+REPLY_ERROR_VERDICT = "取得失敗{}回"  # 済み=FALSEのまま「判定」列に残す回数の記録
+REPLY_ERROR_MAX = 3  # 同じ銘柄がこの回数だけ取れなければ諦める(1銘柄のせいで全体が永久に終わらないのを防ぐ)
+REPLY_ERROR_STREAK = 5  # 使えない応答がこの件数続いたら、確認用の銘柄でAPI全体の不調かを見る
+PROBE_CODE = "7203"  # 決算が必ず取れるはずの銘柄
+
+FSCORE_METRICS = ["roa", "cashFlowFromOperations", "netIncome", "debtToEquityRatio",
+                  "currentRatio", "sharesOutstanding", "grossProfitMargin", "assetTurnover"]
+
+
+def is_usable_fin_data(fin):
+    """決算が1期以上入った応答か。エラー文・空の応答を「データ不足」と取り違えないための確認。"""
+    return isinstance(fin, dict) and isinstance(fin.get("fiscalYears"), dict) and bool(fin["fiscalYears"])
+
+
+def reply_error_count(rec):
+    """「判定」列の「取得失敗n回」からnを読む。無ければ0。"""
+    m = re.fullmatch(r"取得失敗(\d+)回", str(rec.get("判定", "")).strip())
+    return int(m.group(1)) if m else 0
+
+
 def score_pending_candidates(ws, records):
     """「済み」がFALSEの行から、ラジ株ナビの日次クォータ上限まで処理し、結果を書き戻す。
-    戻り値: 今回処理できた件数"""
+    戻り値: 今回処理できた件数
+    エラー文などの使えない応答は「不合格」にせず未処理のまま残す。続いたときは確認用の銘柄を取り、
+    それも取れなければAPI全体の不調とみて打ち切る(回数にも数えない)。"""
+    global _radikabunavi_reply_error_stop
+    _radikabunavi_reply_error_stop = False
     pending_indices = [i for i, rec in enumerate(records) if str(rec.get("済み", "")).strip().upper() != "TRUE"]
     if not pending_indices:
         print("✅ 全候補のFスコア判定が完了済みです")
         return 0
 
+    # 前回までに取れなかった銘柄は後回しにする(同じ順番の中では流動性の高い順のまま)
+    pending_indices.sort(key=lambda i: reply_error_count(records[i]))
     print(f"📚 Fスコア判定中: 未処理{len(pending_indices)}件のうち最大{MAX_FSCORE_TICKERS}件を処理します")
     updates = {}
+    streak = []  # 続けて使えない応答だった行。原因が銘柄側と分かるまで回数に数えない
+
+    def settle_streak():
+        """続いた失敗を銘柄側の問題として記録する"""
+        for i in streak:
+            count = reply_error_count(records[i]) + 1
+            if count >= REPLY_ERROR_MAX:
+                updates[i] = {"済み": "TRUE", "Fスコア": "－", "Fスコア達成率%": "－", "判定": "不合格(取得失敗)"}
+            else:
+                updates[i] = {"判定": REPLY_ERROR_VERDICT.format(count)}
+        streak.clear()
+
+    def api_is_alive():
+        return is_usable_fin_data(radikabunavi_call_tool(
+            "get_edinet_financial_data", {"code": PROBE_CODE, "metrics": FSCORE_METRICS}, use_cache=False))
+
     called = 0  # 実際にAPIを呼んだ銘柄数(上限のカウント対象。キャッシュ命中は数えない)
     for idx in pending_indices:
         if called >= MAX_FSCORE_TICKERS:
@@ -676,13 +724,26 @@ def score_pending_candidates(ws, records):
         calls_before = _radikabunavi_call_count
         fin = radikabunavi_call_tool("get_edinet_financial_data", {
             "code": code,
-            "metrics": ["roa", "cashFlowFromOperations", "netIncome", "debtToEquityRatio",
-                        "currentRatio", "sharesOutstanding", "grossProfitMargin", "assetTurnover"],
+            "metrics": FSCORE_METRICS,
         })
         called += _radikabunavi_call_count - calls_before
         if fin is None:
             # 取得失敗(通信エラー・APIエラー・打ち切り等)は未処理のまま残し、次回の実行でやり直す
             continue
+        if not is_usable_fin_data(fin):
+            reason = str(fin.get("raw_text") or fin.get("error") or "決算データが空")[:100] if isinstance(fin, dict) else "形式が違う"
+            print(f"⚠️ {code}: 使えない応答({reason}) → 不合格にせず未処理のまま残します")
+            streak.append(idx)
+            if len(streak) >= REPLY_ERROR_STREAK and called < MAX_FSCORE_TICKERS:
+                calls_before = _radikabunavi_call_count
+                alive = api_is_alive()
+                called += _radikabunavi_call_count - calls_before
+                if not alive:
+                    _radikabunavi_reply_error_stop = not _radikabunavi_disabled  # 429・認証エラーは従来どおり静かに翌日へ
+                    break
+                settle_streak()
+            continue
+        settle_streak()
         f_score = calc_f_score(fin)
         if not f_score:
             # データ不足で判定不能な銘柄は「済み」にして再処理を避け、不合格扱いにする
@@ -701,9 +762,19 @@ def score_pending_candidates(ws, records):
         }
         time.sleep(1.0)
 
+    # 上限まで使い切ったときは確認せず、回数にも数えない(未処理のまま翌日へ)
+    if streak and called < MAX_FSCORE_TICKERS and not _radikabunavi_reply_error_stop and not _radikabunavi_disabled:
+        if api_is_alive():
+            settle_streak()
+        else:
+            _radikabunavi_reply_error_stop = not _radikabunavi_disabled
+    if _radikabunavi_reply_error_stop:
+        print("⏹️ 使えない応答が続き、確認用の銘柄も取れないため打ち切ります(未処理のまま残し、次回の実行で継続)")
+
     update_work_sheet_rows(ws, records, updates)
-    print(f"✅ 今回のFスコア判定: {len(updates)}件処理")
-    return len(updates)
+    done = sum(1 for u in updates.values() if u.get("済み") == "TRUE")
+    print(f"✅ 今回のFスコア判定: {done}件処理")
+    return done
 
 
 # ============================================================
@@ -748,6 +819,9 @@ def main():
         remaining = sum(1 for r in (records_after or []) if str(r.get("済み", "")).strip().upper() != "TRUE")
         print(f"⏳ 未処理が{remaining}件残っています。翌日以降の実行で継続します"
               f"(「{FINAL_SHEET_NAME}」タブは全件処理完了まで更新されません)")
+    if _radikabunavi_reply_error_stop:
+        print("::error::ラジ株ナビが使えない応答を返し続けたため、監視銘柄の判定を途中で打ち切りました")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
