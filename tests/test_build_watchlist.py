@@ -86,6 +86,84 @@ class FailedFetchTest(_Base):
         bw._radikabunavi_disabled = False
 
 
+class UnusableReplyTest(_Base):
+    """エラー文などの応答を「不合格(データ不足)」で確定しない(2026-Q4に600件で起きた誤記録の再発防止)"""
+    BAD = {"result": {"isError": True, "content": [{"type": "text", "text": "利用上限に達しました"}]}}
+
+    def _run(self, records, reply):
+        """reply: code -> 応答。呼んだcodeの一覧とupdatesを返す"""
+        codes = []
+
+        def req(method, params, request_id=1):
+            codes.append(params["arguments"]["code"])
+            return reply(codes[-1])
+        with mock.patch.object(bw, "_radikabunavi_ensure_session"), \
+                mock.patch.object(bw, "_radikabunavi_request", side_effect=req), \
+                mock.patch.object(bw, "update_work_sheet_rows") as upd:
+            done = bw.score_pending_candidates(mock.Mock(), records)
+        return codes, upd.call_args[0][2], done
+
+    def tearDown(self):
+        bw._radikabunavi_reply_error_stop = False
+
+    def test_all_errors_stop_early_and_leave_pending(self):
+        for bad in (self.BAD,
+                    {"result": {"isError": True, "content": [{"type": "text", "text": '{"error": "limit"}'}]}},
+                    {"result": {"content": [{"type": "text", "text": "busy"}]}},
+                    {"result": {"content": [{"type": "text", "text": '{"fiscalYears": {}}'}]}}):
+            codes, updates, done = self._run(_records(40), lambda c: bad)
+            self.assertEqual((updates, done), ({}, 0))
+            self.assertEqual(len(codes), bw.REPLY_ERROR_STREAK + 1)
+            self.assertTrue(bw._radikabunavi_reply_error_stop)
+
+    def test_errors_after_success_are_not_counted(self):
+        ok = {"1000", "1001"}
+        _, updates, done = self._run(_records(40), lambda c: _good_response() if c in ok else self.BAD)
+        self.assertEqual((set(updates), done), ({0, 1}, 2))
+        self.assertTrue(bw._radikabunavi_reply_error_stop)
+
+    def test_single_bad_code_is_counted_and_others_go_on(self):
+        _, updates, done = self._run(_records(4), lambda c: self.BAD if c == "1001" else _good_response())
+        self.assertEqual(updates[1], {"判定": "取得失敗1回"})
+        self.assertEqual(done, 3)
+        self.assertFalse(bw._radikabunavi_reply_error_stop)
+
+    def test_gives_up_after_three_and_failed_rows_go_last(self):
+        records = _records(3)
+        records[0]["判定"] = "取得失敗2回"
+        codes, updates, done = self._run(records, lambda c: self.BAD if c == "1000" else _good_response())
+        self.assertEqual(codes, ["1001", "1002", "1000", bw.PROBE_CODE])
+        self.assertEqual((updates[0]["済み"], updates[0]["判定"]), ("TRUE", "不合格(取得失敗)"))
+        self.assertEqual(done, 3)
+
+    def test_only_bad_rows_left_can_finish(self):
+        _, updates, _ = self._run(_records(1), lambda c: _good_response() if c == bw.PROBE_CODE else self.BAD)
+        self.assertEqual(updates, {0: {"判定": "取得失敗1回"}})
+
+    def test_one_fiscal_year_is_still_data_shortage(self):
+        one = {"result": {"content": [{"type": "text", "text": '{"fiscalYears": {"2025": {"roa": 0.1}}}'}]}}
+        _, updates, _ = self._run(_records(1), lambda c: one)
+        self.assertEqual(updates[0]["判定"], "不合格(データ不足)")
+
+    def test_never_exceeds_daily_limit(self):
+        for bad in (lambda c: int(c) % 2, lambda c: int(c) % 7 > 1, lambda c: c != bw.PROBE_CODE, lambda c: c == "1029"):
+            with self.subTest():
+                codes, _, _ = self._run(_records(80), lambda c: self.BAD if bad(c) else _good_response())
+                self.assertLessEqual(len(codes), bw.MAX_FSCORE_TICKERS)
+
+    def test_main_exits_nonzero_when_stopped(self):
+        rec = dict(_records(1)[0], 四半期=bw.current_quarter_label())
+
+        def stop(ws, records):
+            bw._radikabunavi_reply_error_stop = True
+        with mock.patch.object(bw, "_open_spreadsheet"), \
+                mock.patch.object(bw, "read_work_sheet", return_value=(mock.Mock(), [rec])), \
+                mock.patch.object(bw, "score_pending_candidates", side_effect=stop):
+            with self.assertRaises(SystemExit) as cm:
+                bw.main()
+        self.assertEqual(cm.exception.code, 1)
+
+
 class DailyLimitTest(_Base):
     def test_limit_is_30_and_derived(self):
         self.assertEqual(bw.RADIKABUNAVI_DAILY_LIMIT, 30)
